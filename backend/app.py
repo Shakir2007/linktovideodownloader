@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import gradio as gr
+import spaces
 import uvicorn
 import yt_dlp
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
@@ -297,6 +298,11 @@ def download_media(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@spaces.GPU
+def _zerogpu_keep_satisfied() -> str:
+    return "ZeroGPU runtime ready"
+
+
 with gr.Blocks(title="LinkToVideoDownloader Backend") as demo:
     gr.Markdown(
         "# LinkToVideoDownloader Backend\n"
@@ -306,6 +312,9 @@ with gr.Blocks(title="LinkToVideoDownloader Backend") as demo:
     out_json = gr.JSON(label="Available Real Formats (Max 4K)")
     btn = gr.Button("Inspect Formats")
     btn.click(fn=_extract_real_formats, inputs=url_in, outputs=out_json)
+    gpu_btn = gr.Button("Runtime Check", visible=False)
+    gpu_out = gr.Textbox(visible=False)
+    gpu_btn.click(fn=_zerogpu_keep_satisfied, inputs=None, outputs=gpu_out)
 
 app = gr.mount_gradio_app(app, demo, path="/")
 
