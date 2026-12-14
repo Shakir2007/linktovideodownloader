@@ -1,0 +1,11 @@
+.DS_Store
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/
+flutter_app/.dart_tool/
+flutter_app/.packages
+flutter_app/build/
+cloudflare-worker/node_modules/
+cloudflare-worker/.wrangler/

@@ -1,0 +1,313 @@
+import os
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any, Optional
+
+import gradio as gr
+import uvicorn
+import yt_dlp
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, HttpUrl
+
+MAX_VIDEO_HEIGHT = 2160  # 4K limit
+
+app = FastAPI(
+    title="LinkToVideoDownloader API",
+    version="1.0.0",
+    description="Real-format video & audio extractor/downloader up to 4K (2160p).",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class FormatRequest(BaseModel):
+    url: HttpUrl
+
+
+def _get_cookie_file() -> Optional[str]:
+    """Write YT_COOKIES secret to a temp file if provided in environment."""
+    cookies_raw = os.getenv("YT_COOKIES", "").strip()
+    if not cookies_raw:
+        return None
+    cookie_path = Path(tempfile.gettempdir()) / "yt_cookies.txt"
+    cookie_path.write_text(cookies_raw, encoding="utf-8")
+    return str(cookie_path)
+
+
+def _base_ydl_opts() -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "geo_bypass": True,
+        "nocheckcertificate": True,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            )
+        },
+    }
+    cookie_file = _get_cookie_file()
+    if cookie_file:
+        opts["cookiefile"] = cookie_file
+    return opts
+
+
+def _sanitize_filename(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name).strip()
+    return cleaned[:120] or "download"
+
+
+def _format_size(num_bytes: Optional[int]) -> Optional[str]:
+    if not num_bytes or num_bytes <= 0:
+        return None
+    for unit in ("B", "KB", "MB", "GB"):
+        if num_bytes < 1024:
+            return f"{num_bytes:.1f} {unit}"
+        num_bytes /= 1024  # type: ignore[assignment]
+    return f"{num_bytes:.1f} TB"
+
+
+def _quality_label(height: int) -> str:
+    if height >= 2160:
+        return "4K (2160p)"
+    if height >= 1440:
+        return "2K (1440p)"
+    return f"{height}p"
+
+
+def _extract_real_formats(url: str) -> dict[str, Any]:
+    opts = _base_ydl_opts()
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    if not info:
+        raise HTTPException(status_code=400, detail="Could not extract video info.")
+
+    raw_formats: list[dict[str, Any]] = info.get("formats") or []
+
+    # Best audio size estimate for video-only streams that will be merged
+    audio_candidates = [
+        f
+        for f in raw_formats
+        if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")
+    ]
+    best_audio_size = 0
+    if audio_candidates:
+        best_audio = max(
+            audio_candidates,
+            key=lambda f: (f.get("abr") or 0, f.get("tbr") or 0),
+        )
+        best_audio_size = (
+            best_audio.get("filesize") or best_audio.get("filesize_approx") or 0
+        )
+
+    # Deduplicate real video formats by (height, ext), keeping highest bitrate/fps
+    video_map: dict[tuple[int, str], dict[str, Any]] = {}
+    for f in raw_formats:
+        vcodec = f.get("vcodec")
+        height = f.get("height")
+        if not vcodec or vcodec == "none" or not height:
+            continue
+        if height > MAX_VIDEO_HEIGHT:
+            continue
+
+        ext = (f.get("ext") or "mp4").lower()
+        # Normalize merged output ext to mp4/webm
+        out_ext = "mp4" if ext in ("mp4", "m4v", "mov") else ext
+        has_audio = f.get("acodec") not in (None, "none")
+        size = f.get("filesize") or f.get("filesize_approx") or 0
+        if not has_audio and size and best_audio_size:
+            size += best_audio_size
+
+        key = (int(height), out_ext)
+        score = (
+            1 if has_audio else 0,
+            f.get("fps") or 0,
+            f.get("tbr") or 0,
+        )
+        existing = video_map.get(key)
+        if not existing or score > existing["_score"]:
+            video_map[key] = {
+                "format_id": f["format_id"],
+                "quality": _quality_label(int(height)),
+                "height": int(height),
+                "fps": f.get("fps"),
+                "ext": out_ext,
+                "has_audio": has_audio,
+                "needs_merge": not has_audio,
+                "filesize": size if size > 0 else None,
+                "filesize_text": _format_size(size) if size > 0 else None,
+                "vcodec": vcodec.split(".")[0],
+                "_score": score,
+            }
+
+    video_formats = sorted(
+        video_map.values(),
+        key=lambda x: (x["height"], 1 if x["ext"] == "mp4" else 0, x["fps"] or 0),
+        reverse=True,
+    )
+    for item in video_formats:
+        item.pop("_score", None)
+
+    # Real audio formats only
+    audio_map: dict[tuple[int, str], dict[str, Any]] = {}
+    for f in audio_candidates:
+        ext = (f.get("ext") or "m4a").lower()
+        abr = int(round(f.get("abr") or f.get("tbr") or 0))
+        size = f.get("filesize") or f.get("filesize_approx") or 0
+        key = (abr, ext)
+        existing = audio_map.get(key)
+        if not existing or size > (existing.get("filesize") or 0):
+            audio_map[key] = {
+                "format_id": f["format_id"],
+                "quality": f"{abr} kbps" if abr > 0 else "Original Audio",
+                "abr": abr,
+                "ext": ext,
+                "filesize": size if size > 0 else None,
+                "filesize_text": _format_size(size) if size > 0 else None,
+                "acodec": (f.get("acodec") or "").split(".")[0],
+            }
+
+    audio_formats = sorted(
+        audio_map.values(),
+        key=lambda x: (x["abr"], 1 if x["ext"] == "m4a" else 0),
+        reverse=True,
+    )
+
+    # Fallback: if site only has combined streams and zero separate audio streams,
+    # expose best combined audio extraction only when video_formats exist.
+    if not audio_formats and video_formats:
+        audio_formats.append(
+            {
+                "format_id": "bestaudio/best",
+                "quality": "Original Audio (M4A)",
+                "abr": 0,
+                "ext": "m4a",
+                "filesize": None,
+                "filesize_text": None,
+                "acodec": "aac",
+                "extract_audio": True,
+            }
+        )
+
+    return {
+        "title": info.get("title") or "Untitled Video",
+        "thumbnail": info.get("thumbnail"),
+        "duration": info.get("duration"),
+        "uploader": info.get("uploader") or info.get("channel"),
+        "extractor": info.get("extractor_key") or info.get("extractor"),
+        "webpage_url": info.get("webpage_url") or url,
+        "video_formats": video_formats,
+        "audio_formats": audio_formats,
+    }
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok", "ffmpeg": str(bool(shutil.which("ffmpeg")))}
+
+
+@app.post("/api/formats")
+def get_formats(payload: FormatRequest) -> dict[str, Any]:
+    try:
+        return _extract_real_formats(str(payload.url))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/download")
+def download_media(
+    background_tasks: BackgroundTasks,
+    url: str = Query(..., description="Source video URL"),
+    format_id: str = Query(..., description="Exact yt-dlp format_id"),
+    media_type: str = Query("video", pattern="^(video|audio)$"),
+    needs_merge: bool = Query(False),
+    extract_audio: bool = Query(False),
+    ext: str = Query("mp4"),
+):
+    tmp_dir = tempfile.mkdtemp(prefix="ltvd_")
+    background_tasks.add_task(shutil.rmtree, tmp_dir, True)
+
+    opts = _base_ydl_opts()
+    opts["outtmpl"] = os.path.join(tmp_dir, "%(title).100s.%(ext)s")
+
+    if media_type == "video":
+        if needs_merge:
+            opts["format"] = f"{format_id}+bestaudio/best"
+            opts["merge_output_format"] = ext if ext in ("mp4", "mkv", "webm") else "mp4"
+        else:
+            opts["format"] = format_id
+    else:
+        opts["format"] = format_id
+        if extract_audio:
+            opts["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "m4a",
+                }
+            ]
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            downloaded_path = ydl.prepare_filename(info)
+            if media_type == "video" and needs_merge:
+                merged_ext = opts.get("merge_output_format", "mp4")
+                candidate = str(Path(downloaded_path).with_suffix(f".{merged_ext}"))
+                if os.path.exists(candidate):
+                    downloaded_path = candidate
+            elif media_type == "audio" and extract_audio:
+                candidate = str(Path(downloaded_path).with_suffix(".m4a"))
+                if os.path.exists(candidate):
+                    downloaded_path = candidate
+
+            if not os.path.exists(downloaded_path):
+                files = list(Path(tmp_dir).glob("*"))
+                if not files:
+                    raise HTTPException(status_code=500, detail="Download produced no file.")
+                downloaded_path = str(files[0])
+
+        title = _sanitize_filename(info.get("title") or "video")
+        final_ext = Path(downloaded_path).suffix or f".{ext}"
+        download_name = f"{title}{final_ext}"
+
+        return FileResponse(
+            path=downloaded_path,
+            filename=download_name,
+            media_type="application/octet-stream",
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+with gr.Blocks(title="LinkToVideoDownloader Backend") as demo:
+    gr.Markdown(
+        "# LinkToVideoDownloader Backend\n"
+        "API endpoints active: `GET /health`, `POST /api/formats`, `GET /api/download`."
+    )
+    url_in = gr.Textbox(label="Test Video URL", placeholder="https://...")
+    out_json = gr.JSON(label="Available Real Formats (Max 4K)")
+    btn = gr.Button("Inspect Formats")
+    btn.click(fn=_extract_real_formats, inputs=url_in, outputs=out_json)
+
+app = gr.mount_gradio_app(app, demo, path="/")
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "7860")))
