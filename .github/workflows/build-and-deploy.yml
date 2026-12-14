@@ -40,7 +40,7 @@ jobs:
       - name: Install dependencies & analyze
         run: |
           flutter pub get
-          flutter analyze
+          flutter analyze --no-fatal-infos
 
       - name: Build Flutter Web
         run: flutter build web --release

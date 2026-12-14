@@ -3,9 +3,7 @@ main = "src/index.js"
 compatibility_date = "2024-12-01"
 
 [vars]
-# Replace with your Hugging Face Space URL after creating the Space:
-# Example: "https://your-username-linktovideodownloader.hf.space"
-HF_SPACE_URL = "https://YOUR_HF_USERNAME-linktovideodownloader.hf.space"
+HF_SPACE_URL = "https://shakir20072007-linktovideodownloader.hf.space"
 
 [triggers]
 # Pings Hugging Face Space every 30 minutes so it never enters sleep mode
