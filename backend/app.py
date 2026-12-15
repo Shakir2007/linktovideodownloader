@@ -35,17 +35,29 @@ class FormatRequest(BaseModel):
     url: HttpUrl
 
 
-def _get_cookie_file() -> Optional[str]:
-    """Write YT_COOKIES secret to a temp file if provided in environment."""
-    cookies_raw = os.getenv("YT_COOKIES", "").strip()
-    if not cookies_raw:
-        return None
-    cookie_path = Path(tempfile.gettempdir()) / "yt_cookies.txt"
-    cookie_path.write_text(cookies_raw, encoding="utf-8")
-    return str(cookie_path)
+def _get_cookie_files() -> list[str]:
+    """Write YT_COOKIES and YT_COOKIES_2..N secrets to temp files if provided."""
+    keys: list[tuple[int, str]] = []
+    if os.getenv("YT_COOKIES", "").strip():
+        keys.append((1, "YT_COOKIES"))
+    for env_key in os.environ:
+        m = re.fullmatch(r"YT_COOKIES_(\d+)", env_key)
+        if m and os.getenv(env_key, "").strip():
+            keys.append((int(m.group(1)), env_key))
+    keys.sort(key=lambda item: item[0])
+
+    paths: list[str] = []
+    for idx, env_key in keys:
+        cookies_raw = os.getenv(env_key, "").strip()
+        if not cookies_raw:
+            continue
+        cookie_path = Path(tempfile.gettempdir()) / f"yt_cookies_{idx}.txt"
+        cookie_path.write_text(cookies_raw, encoding="utf-8")
+        paths.append(str(cookie_path))
+    return paths
 
 
-def _base_ydl_opts() -> dict[str, Any]:
+def _base_ydl_opts(cookie_file: Optional[str] = None) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -60,7 +72,6 @@ def _base_ydl_opts() -> dict[str, Any]:
             )
         },
     }
-    cookie_file = _get_cookie_file()
     if cookie_file:
         opts["cookiefile"] = cookie_file
     return opts
@@ -94,17 +105,21 @@ def _run_ydl_with_fallback(
     extra_opts: Optional[dict[str, Any]] = None,
     download: bool = False,
 ) -> tuple[dict[str, Any], Optional[str]]:
-    """Try default yt-dlp first, then fallback YouTube player clients if bot-checked."""
-    base = _base_ydl_opts()
-    if extra_opts:
-        base.update(extra_opts)
+    """Try each configured cookie account + fallback YouTube player clients."""
+    cookie_files: list[Optional[str]] = list(_get_cookie_files()) or [None]
+    is_youtube = "youtube.com" in url or "youtu.be" in url
 
-    attempts: list[dict[str, Any]] = [base]
-    if "youtube.com" in url or "youtu.be" in url:
-        for clients in (["tv_embedded", "web"], ["android_vr"], ["ios", "web_safari"]):
-            alt = dict(base)
-            alt["extractor_args"] = {"youtube": {"player_client": clients}}
-            attempts.append(alt)
+    attempts: list[dict[str, Any]] = []
+    for cookie_file in cookie_files:
+        base = _base_ydl_opts(cookie_file)
+        if extra_opts:
+            base.update(extra_opts)
+        attempts.append(base)
+        if is_youtube:
+            for clients in (["tv_embedded", "web"], ["android_vr"], ["ios", "web_safari"]):
+                alt = dict(base)
+                alt["extractor_args"] = {"youtube": {"player_client": clients}}
+                attempts.append(alt)
 
     last_exc: Optional[Exception] = None
     for opts in attempts:
@@ -117,7 +132,16 @@ def _run_ydl_with_fallback(
         except Exception as exc:
             last_exc = exc
             msg = str(exc).lower()
-            if "sign in to confirm" not in msg and "bot" not in msg and "requested format" not in msg:
+            retryable = (
+                "sign in to confirm",
+                "bot",
+                "requested format",
+                "429",
+                "too many requests",
+                "cookies",
+                "login",
+            )
+            if not any(token in msg for token in retryable):
                 raise
 
     if last_exc:
