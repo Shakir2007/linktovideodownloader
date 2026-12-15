@@ -89,13 +89,44 @@ def _quality_label(height: int) -> str:
     return f"{height}p"
 
 
-def _extract_real_formats(url: str) -> dict[str, Any]:
-    opts = _base_ydl_opts()
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+def _run_ydl_with_fallback(
+    url: str,
+    extra_opts: Optional[dict[str, Any]] = None,
+    download: bool = False,
+) -> tuple[dict[str, Any], Optional[str]]:
+    """Try default yt-dlp first, then fallback YouTube player clients if bot-checked."""
+    base = _base_ydl_opts()
+    if extra_opts:
+        base.update(extra_opts)
 
-    if not info:
-        raise HTTPException(status_code=400, detail="Could not extract video info.")
+    attempts: list[dict[str, Any]] = [base]
+    if "youtube.com" in url or "youtu.be" in url:
+        for clients in (["tv_embedded", "web"], ["android_vr"], ["ios", "web_safari"]):
+            alt = dict(base)
+            alt["extractor_args"] = {"youtube": {"player_client": clients}}
+            attempts.append(alt)
+
+    last_exc: Optional[Exception] = None
+    for opts in attempts:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=download)
+                if info:
+                    filename = ydl.prepare_filename(info) if download else None
+                    return info, filename
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc).lower()
+            if "sign in to confirm" not in msg and "bot" not in msg and "requested format" not in msg:
+                raise
+
+    if last_exc:
+        raise last_exc
+    raise HTTPException(status_code=400, detail="Could not extract video info.")
+
+
+def _extract_real_formats(url: str) -> dict[str, Any]:
+    info, _ = _run_ydl_with_fallback(url, download=False)
 
     raw_formats: list[dict[str, Any]] = info.get("formats") or []
 
@@ -264,24 +295,23 @@ def download_media(
             ]
 
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            downloaded_path = ydl.prepare_filename(info)
-            if media_type == "video" and needs_merge:
-                merged_ext = opts.get("merge_output_format", "mp4")
-                candidate = str(Path(downloaded_path).with_suffix(f".{merged_ext}"))
-                if os.path.exists(candidate):
-                    downloaded_path = candidate
-            elif media_type == "audio" and extract_audio:
-                candidate = str(Path(downloaded_path).with_suffix(".m4a"))
-                if os.path.exists(candidate):
-                    downloaded_path = candidate
+        info, prepared = _run_ydl_with_fallback(url, extra_opts=opts, download=True)
+        downloaded_path = prepared or ""
+        if media_type == "video" and needs_merge and downloaded_path:
+            merged_ext = opts.get("merge_output_format", "mp4")
+            candidate = str(Path(downloaded_path).with_suffix(f".{merged_ext}"))
+            if os.path.exists(candidate):
+                downloaded_path = candidate
+        elif media_type == "audio" and extract_audio and downloaded_path:
+            candidate = str(Path(downloaded_path).with_suffix(".m4a"))
+            if os.path.exists(candidate):
+                downloaded_path = candidate
 
-            if not os.path.exists(downloaded_path):
-                files = list(Path(tmp_dir).glob("*"))
-                if not files:
-                    raise HTTPException(status_code=500, detail="Download produced no file.")
-                downloaded_path = str(files[0])
+        if not downloaded_path or not os.path.exists(downloaded_path):
+            files = list(Path(tmp_dir).glob("*"))
+            if not files:
+                raise HTTPException(status_code=500, detail="Download produced no file.")
+            downloaded_path = str(files[0])
 
         title = _sanitize_filename(info.get("title") or "video")
         final_ext = Path(downloaded_path).suffix or f".{ext}"
