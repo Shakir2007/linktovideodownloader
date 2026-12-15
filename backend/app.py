@@ -72,6 +72,8 @@ def _base_ydl_opts(cookie_file: Optional[str] = None) -> dict[str, Any]:
             )
         },
     }
+    if shutil.which("node"):
+        opts["js_runtimes"] = {"node": {}}
     if cookie_file:
         opts["cookiefile"] = cookie_file
     return opts
@@ -272,8 +274,13 @@ def _extract_real_formats(url: str) -> dict[str, Any]:
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok", "ffmpeg": str(bool(shutil.which("ffmpeg")))}
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "ffmpeg": str(bool(shutil.which("ffmpeg"))),
+        "nodejs": str(bool(shutil.which("node"))),
+        "cookie_slots": len(_get_cookie_files()),
+    }
 
 
 @app.post("/api/formats")
