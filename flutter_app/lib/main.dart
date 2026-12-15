@@ -3,6 +3,7 @@ import 'pages/guide_page.dart';
 import 'pages/history_page.dart';
 import 'pages/home_page.dart';
 import 'services/session_store.dart';
+import 'services/update_service.dart';
 
 void main() {
   runApp(const VideoDownloaderApp());
@@ -47,6 +48,11 @@ class _AppShellState extends State<AppShell> {
   void initState() {
     super.initState();
     SessionStore.restore().then((_) => _refreshSession());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        UpdateService.checkForUpdate(context);
+      }
+    });
   }
 
   void _refreshSession() {
@@ -86,6 +92,16 @@ class _AppShellState extends State<AppShell> {
             ),
           ],
         ),
+        actions: [
+          IconButton(
+            tooltip: 'Check for Updates',
+            icon: const Icon(Icons.system_update_rounded, size: 20),
+            onPressed: () => UpdateService.checkForUpdate(
+              context,
+              showUpToDateMessage: true,
+            ),
+          ),
+        ],
       ),
       body: AnimatedSwitcher(
         duration: const Duration(milliseconds: 280),
