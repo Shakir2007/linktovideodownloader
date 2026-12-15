@@ -1,7 +1,11 @@
+import json
 import os
 import re
 import shutil
 import tempfile
+import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
@@ -35,8 +39,67 @@ class FormatRequest(BaseModel):
     url: HttpUrl
 
 
+_SHEET_CACHE: dict[str, Any] = {"ts": 0.0, "entries": []}
+_SHEET_CACHE_TTL = 60.0
+
+
+def _filter_youtube_cookies(raw_text: str) -> str:
+    """Keep Netscape header and only .youtube.com cookie lines to avoid conflicts."""
+    lines = ["# Netscape HTTP Cookie File", ""]
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain = parts[0].lstrip(".").lower()
+        if domain == "youtube.com" or domain.endswith(".youtube.com"):
+            lines.append(line)
+    return "\n".join(lines) + "\n" if len(lines) > 2 else ""
+
+
+def _fetch_sheet_cookie_entries() -> list[str]:
+    """Fetch isolated per-row cookie strings from private Google Sheet Web App."""
+    sheet_url = os.getenv("SHEET_COOKIES_URL", "").strip()
+    if not sheet_url:
+        return []
+
+    now = time.time()
+    if now - float(_SHEET_CACHE["ts"]) < _SHEET_CACHE_TTL:
+        return list(_SHEET_CACHE["entries"])
+
+    sheet_key = os.getenv("SHEET_COOKIES_KEY", "").strip()
+    req_url = sheet_url
+    if sheet_key:
+        sep = "&" if "?" in req_url else "?"
+        req_url = f"{req_url}{sep}key={urllib.parse.quote(sheet_key)}"
+
+    try:
+        req = urllib.request.Request(req_url, headers={"User-Agent": "LinkToVideoDownloader/1.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        raw_list = data.get("cookies") or []
+        entries = [str(item).strip() for item in raw_list if str(item).strip()]
+        _SHEET_CACHE["ts"] = now
+        _SHEET_CACHE["entries"] = entries
+        return entries
+    except Exception:
+        return list(_SHEET_CACHE["entries"])
+
+
 def _get_cookie_files() -> list[str]:
-    """Write YT_COOKIES and YT_COOKIES_2..N secrets to temp files if provided."""
+    """Write Google Sheet rows and YT_COOKIES..YT_COOKIES_N to isolated temp files."""
+    paths: list[str] = []
+
+    for idx, raw_entry in enumerate(_fetch_sheet_cookie_entries(), start=1):
+        filtered = _filter_youtube_cookies(raw_entry)
+        if not filtered:
+            continue
+        cookie_path = Path(tempfile.gettempdir()) / f"yt_cookies_sheet_{idx}.txt"
+        cookie_path.write_text(filtered, encoding="utf-8")
+        paths.append(str(cookie_path))
+
     keys: list[tuple[int, str]] = []
     if os.getenv("YT_COOKIES", "").strip():
         keys.append((1, "YT_COOKIES"))
@@ -46,7 +109,6 @@ def _get_cookie_files() -> list[str]:
             keys.append((int(m.group(1)), env_key))
     keys.sort(key=lambda item: item[0])
 
-    paths: list[str] = []
     for idx, env_key in keys:
         cookies_raw = os.getenv(env_key, "").strip()
         if not cookies_raw:
@@ -279,6 +341,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "ffmpeg": str(bool(shutil.which("ffmpeg"))),
         "nodejs": str(bool(shutil.which("node"))),
+        "sheet_configured": bool(os.getenv("SHEET_COOKIES_URL", "").strip()),
         "cookie_slots": len(_get_cookie_files()),
     }
 
