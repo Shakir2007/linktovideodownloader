@@ -9,3 +9,5 @@ flutter_app/.packages
 flutter_app/build/
 cloudflare-worker/node_modules/
 cloudflare-worker/.wrangler/
+
+release/
