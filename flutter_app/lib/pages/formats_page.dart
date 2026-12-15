@@ -3,6 +3,7 @@ import '../models/video_info.dart';
 import '../services/api_service.dart';
 import '../services/download_helper.dart';
 import '../services/session_store.dart';
+import '../services/youtube_local_service.dart';
 import '../widgets/analyzing_view.dart';
 import '../widgets/animated_backdrop.dart';
 
@@ -90,22 +91,39 @@ class _FormatsPageState extends State<FormatsPage>
     });
 
     try {
-      final uri = ApiService.buildDownloadUri(
-        url: info.webpageUrl,
-        formatId: formatId,
-        mediaType: mediaType,
-        ext: ext,
-        needsMerge: needsMerge,
-        extractAudio: extractAudio,
-      );
+      final isLocalYt = isDirectYouTubeSupported(info.webpageUrl) &&
+          (formatId.startsWith('muxed:') ||
+              formatId.startsWith('video:') ||
+              formatId.startsWith('audio:'));
 
-      final result = await startDownload(
-        downloadUri: uri,
-        suggestedFilename: '${info.title}.$ext',
-        onProgress: (p) {
-          if (mounted) setState(() => _downloadProgress = p);
-        },
-      );
+      final String result;
+      if (isLocalYt) {
+        result = await downloadYouTubeLocal(
+          url: info.webpageUrl,
+          formatId: formatId,
+          suggestedFilename: '${info.title}.$ext',
+          onProgress: (p) {
+            if (mounted) setState(() => _downloadProgress = p);
+          },
+        );
+      } else {
+        final uri = ApiService.buildDownloadUri(
+          url: info.webpageUrl,
+          formatId: formatId,
+          mediaType: mediaType,
+          ext: ext,
+          needsMerge: needsMerge,
+          extractAudio: extractAudio,
+        );
+
+        result = await startDownload(
+          downloadUri: uri,
+          suggestedFilename: '${info.title}.$ext',
+          onProgress: (p) {
+            if (mounted) setState(() => _downloadProgress = p);
+          },
+        );
+      }
 
       SessionStore.recordDownload(info.webpageUrl, '$label (${ext.toUpperCase()})');
       widget.onSessionUpdated();

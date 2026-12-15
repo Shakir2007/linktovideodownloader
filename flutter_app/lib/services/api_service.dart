@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import '../models/video_info.dart';
+import 'youtube_local_service.dart';
 
 class ApiService {
   // Routed via Cloudflare Worker so Web & APK share the exact same endpoint
@@ -11,12 +12,19 @@ class ApiService {
   );
 
   static Future<VideoInfo> fetchFormats(String url) async {
+    final trimmed = url.trim();
+    // On Android APK, extract YouTube directly using the user's phone IP
+    // (zero cookies, zero backend server required).
+    if (isDirectYouTubeSupported(trimmed)) {
+      return fetchYouTubeFormatsLocal(trimmed);
+    }
+
     final uri = Uri.parse('$baseUrl/api/formats');
     final response = await http
         .post(
           uri,
           headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({'url': url.trim()}),
+          body: jsonEncode({'url': trimmed}),
         )
         .timeout(const Duration(seconds: 60));
 
